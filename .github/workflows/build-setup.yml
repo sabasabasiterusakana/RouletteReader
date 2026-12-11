@@ -65,8 +65,15 @@ jobs:
               function Find-Python {
                   foreach ($p in $candidates) {
                       if (Test-Path -LiteralPath $p -PathType Leaf) {
-                          & $p -c 'import tkinter, venv, ensurepip, struct, sys; assert sys.version_info[:2] == (3,13) and struct.calcsize("P") == 8' 2>$null
-                          if ($LASTEXITCODE -eq 0) { return $p }
+                          $previousPreference = $ErrorActionPreference
+                          try {
+                              $ErrorActionPreference = 'Continue'
+                              $output = & $p -c 'import tkinter, venv, ensurepip, sys; assert sys.version_info[:2] == (3,13) and sys.maxsize > 2**32' 2>&1
+                              $code = $LASTEXITCODE
+                              if ($output) { $output | ForEach-Object { Write-Host $_ } }
+                              if ($code -eq 0) { return $p }
+                              Write-Host "Python validation failed (exit $code): $p"
+                          } finally { $ErrorActionPreference = $previousPreference }
                       }
                   }
               }
@@ -93,8 +100,13 @@ jobs:
               if (!$s.Contains($old)) { throw 'Installer layout changed; update build script.' }
               $s = $s.Replace($old, 'if ($env:RR_SETUP_PYTHON) { & $env:RR_SETUP_PYTHON -m venv (Join-Path $dest ''.venv'') } elseif (Get-Command py -ErrorAction SilentlyContinue) {')
               Set-Content -LiteralPath $script -Value $s -Encoding UTF8
-              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
-              if ($LASTEXITCODE -ne 0) { throw 'Roulette Reader installation failed.' }
+              $previousPreference = $ErrorActionPreference
+              try {
+                  $ErrorActionPreference = 'Continue'
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script 2>&1 | ForEach-Object { Write-Host $_ }
+                  $code = $LASTEXITCODE
+              } finally { $ErrorActionPreference = $previousPreference }
+              if ($code -ne 0) { throw "Roulette Reader installation failed (exit $code)." }
               exit 0
           } catch { Write-Host $_; exit 1 } finally { Stop-Transcript | Out-Null }
           '@ | Set-Content bootstrap.ps1 -Encoding utf8BOM
