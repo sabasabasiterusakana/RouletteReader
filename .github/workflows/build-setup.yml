@@ -1,0 +1,151 @@
+name: Build Windows installer
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v6.4.1)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: setup-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  setup:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RR_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Obtain Python version
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Download and verify release payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RR_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
+          gh release download $env:RR_TAG --pattern 'RouletteReader-update.zip' --pattern 'RouletteReader-update.zip.sha256'
+          if ($LASTEXITCODE -ne 0) { throw 'Release assets not available' }
+          $expected = ((Get-Content 'RouletteReader-update.zip.sha256' -Raw).Trim() -split '\s+')[0]
+          $actual = (Get-FileHash 'RouletteReader-update.zip' -Algorithm SHA256).Hash
+          if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $expected -ne $actual) { throw 'Payload checksum mismatch' }
+          Expand-Archive 'RouletteReader-update.zip' -DestinationPath payload
+          if ((Get-Content 'payload/version.txt' -Raw).Trim() -ne $env:RR_TAG.Substring(1)) { throw 'Version mismatch' }
+          $pv = (python -c "import sys; print('.'.join(map(str,sys.version_info[:3])))").Trim()
+          if ($pv -notmatch '^3\.13\.\d+$') { throw 'Unexpected Python version' }
+          Invoke-WebRequest "https://www.python.org/ftp/python/$pv/python-$pv-amd64.exe" -OutFile python-setup.exe
+          $signature = Get-AuthenticodeSignature python-setup.exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Python Software Foundation') { throw 'Python installer signature verification failed' }
+      - name: Create installer scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:LOCALAPPDATA 'RouletteReader'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $log = Join-Path $data 'setup.log'
+          Start-Transcript -Path $log -Force | Out-Null
+          try {
+              $dest = Join-Path $env:LOCALAPPDATA 'Programs\RouletteReader'
+              $running = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^python(w)?\.exe$' -and $_.CommandLine -match [regex]::Escape($dest) -and $_.CommandLine -match '(app|web_window|launch)\.py' }
+              if ($running) { throw 'Close Roulette Reader before running Setup.' }
+              $target = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313'
+              $candidates = @((Join-Path $target 'python.exe'))
+              foreach ($key in @('HKCU:\Software\Python\PythonCore\3.13\InstallPath','HKLM:\Software\Python\PythonCore\3.13\InstallPath')) {
+                  if (Test-Path $key) { $p = (Get-Item $key).GetValue(''); if ($p) { $candidates += (Join-Path $p 'python.exe') } }
+              }
+              function Find-Python {
+                  foreach ($p in $candidates) {
+                      if (Test-Path -LiteralPath $p -PathType Leaf) {
+                          & $p -c 'import tkinter, venv, ensurepip, struct, sys; assert sys.version_info[:2] == (3,13) and struct.calcsize("P") == 8' 2>$null
+                          if ($LASTEXITCODE -eq 0) { return $p }
+                      }
+                  }
+              }
+              $venv = Join-Path $dest '.venv\Scripts\python.exe'
+              if (!(Test-Path $venv)) {
+                  $python = Find-Python
+                  if (!$python) {
+                      $installer = Join-Path $PSScriptRoot 'python-setup.exe'
+                      $signature = Get-AuthenticodeSignature $installer
+                      if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Python Software Foundation') { throw 'Python signature verification failed' }
+                      $args = '/quiet InstallAllUsers=0 Include_launcher=0 Include_test=0 Include_pip=1 Include_tcltk=1 PrependPath=0 Shortcuts=0 TargetDir="' + $target + '"'
+                      $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+                      if ($p.ExitCode -ne 0) { throw "Python installation failed: $($p.ExitCode)" }
+                      $python = Find-Python
+                      if (!$python) { throw 'Python installation could not be verified.' }
+                  }
+                  $env:RR_SETUP_PYTHON = $python
+              }
+              $payload = Join-Path $PSScriptRoot 'payload'
+              Expand-Archive -LiteralPath (Join-Path $PSScriptRoot 'RouletteReader-update.zip') -DestinationPath $payload -Force
+              $script = Join-Path $payload 'install.ps1'
+              $s = Get-Content $script -Raw
+              $old = 'if (Get-Command py -ErrorAction SilentlyContinue) {'
+              if (!$s.Contains($old)) { throw 'Installer layout changed; update build script.' }
+              $s = $s.Replace($old, 'if ($env:RR_SETUP_PYTHON) { & $env:RR_SETUP_PYTHON -m venv (Join-Path $dest ''.venv'') } elseif (Get-Command py -ErrorAction SilentlyContinue) {')
+              Set-Content -LiteralPath $script -Value $s -Encoding UTF8
+              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+              if ($LASTEXITCODE -ne 0) { throw 'Roulette Reader installation failed.' }
+              exit 0
+          } catch { Write-Host $_; exit 1 } finally { Stop-Transcript | Out-Null }
+          '@ | Set-Content bootstrap.ps1 -Encoding utf8BOM
+          @'
+          [Setup]
+          AppId=RouletteReaderSetup
+          AppName=Roulette Reader
+          AppVersion={#MyVersion}
+          DefaultDirName={localappdata}\Programs\RouletteReader
+          DisableDirPage=yes
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          Uninstallable=no
+          CreateUninstallRegKey=no
+          CreateAppDir=no
+          OutputDir=out
+          OutputBaseFilename=RouletteReader-Setup
+          SetupIconFile=payload\app.ico
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          [Files]
+          Source: "bootstrap.ps1"; Flags: dontcopy noencryption
+          Source: "RouletteReader-update.zip"; Flags: dontcopy noencryption
+          Source: "python-setup.exe"; Flags: dontcopy noencryption
+          [Code]
+          function PrepareToInstall(var NeedsRestart: Boolean): String;
+          var ResultCode: Integer;
+          begin
+            Result := '';
+            ExtractTemporaryFile('bootstrap.ps1');
+            ExtractTemporaryFile('RouletteReader-update.zip');
+            ExtractTemporaryFile('python-setup.exe');
+            if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\bootstrap.ps1') + '"', ExpandConstant('{tmp}'), SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+              Result := 'Could not start the installer. Try again.'
+            else if ResultCode <> 0 then
+              Result := 'Installation failed. See ' + ExpandConstant('{localappdata}\RouletteReader\setup.log');
+          end;
+          '@ | Set-Content setup.iss -Encoding utf8BOM
+      - name: Build Setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          & $iscc ("/DMyVersion=" + $env:RR_TAG.Substring(1)) setup.iss
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path out/RouletteReader-Setup.exe)) { throw 'Setup compilation failed' }
+          gh release upload $env:RR_TAG out/RouletteReader-Setup.exe --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Setup upload failed' }
